@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -23,6 +24,20 @@ from .evaluate import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class PromptGateError(RuntimeError):
+    """A/B 质量门禁未通过：候选版本未被采纳。"""
+
+
+def _gate_enabled_from_env() -> bool:
+    """A/B 门禁开关默认值（AIRY_PROMPT_AB_GATE=1 时默认开启）。"""
+    return os.environ.get("AIRY_PROMPT_AB_GATE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 # ─── Data Models ──────────────────────────────────────────
 
@@ -168,11 +183,17 @@ class ABTestRunner:
         prompts_dir: str = "ecosystem/prompts",
         gateway_url: str = "http://localhost:8080",
         timeout_ms: int = 30000,
+        *,
+        gate_enabled: Optional[bool] = None,
     ):
         self._evaluator = PromptEvaluator(
             prompts_dir=prompts_dir,
             gateway_url=gateway_url,
             timeout_ms=timeout_ms,
+        )
+        # A/B 质量门禁开关：显式参数优先，缺省读环境变量。
+        self._gate_enabled = (
+            _gate_enabled_from_env() if gate_enabled is None else gate_enabled
         )
 
     def ab_test(
@@ -219,6 +240,14 @@ class ABTestRunner:
         summary = self._generate_summary(
             prompt_name, baseline_version, candidate_version, deltas, recommendation
         )
+
+        # O-97：A/B 质量门禁开关——开启时仅允许采纳候选版本，
+        # 否则以 PromptGateError 显式失败（阻断发布）。
+        if self._gate_enabled and recommendation != "adopt_candidate":
+            raise PromptGateError(
+                f"A/B 门禁未通过：prompt={prompt_name} "
+                f"{baseline_version} vs {candidate_version} recommendation={recommendation}"
+            )
 
         return ABTestReport(
             prompt_name=prompt_name,
@@ -377,6 +406,12 @@ def main() -> None:
         help="Prompts directory",
     )
     parser.add_argument("--gateway-url", default="http://localhost:8080")
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        default=None,
+        help="启用 A/B 质量门禁：候选未胜出时以非零退出码失败",
+    )
     parser.add_argument("--output", default=None, help="Output report path (JSON)")
     args = parser.parse_args()
 
@@ -385,13 +420,18 @@ def main() -> None:
     runner = ABTestRunner(
         prompts_dir=args.prompts_dir,
         gateway_url=args.gateway_url,
+        gate_enabled=args.gate,
     )
-    report = runner.ab_test(
-        prompt_name=args.prompt_name,
-        baseline_version=args.baseline,
-        candidate_version=args.candidate,
-        dataset_path=args.dataset,
-    )
+    try:
+        report = runner.ab_test(
+            prompt_name=args.prompt_name,
+            baseline_version=args.baseline,
+            candidate_version=args.candidate,
+            dataset_path=args.dataset,
+        )
+    except PromptGateError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(2) from exc
 
     report_dict = asdict(report)
     output = json.dumps(report_dict, indent=2, ensure_ascii=False)
