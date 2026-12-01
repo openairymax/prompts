@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import socket
 import sys
 import time
 from dataclasses import dataclass, field, asdict
@@ -36,6 +38,97 @@ def _warn_offline_mode(message: str) -> None:
     if not _OFFLINE_WARNED:
         _OFFLINE_WARNED = True
         print(full, file=sys.stderr)
+
+
+# ─── Model Client (llm_d 网关) ────────────────────────────
+
+
+def _resolve_llm_sock() -> str:
+    """解析 llm_d 的 Unix socket 路径（与 daemon 的 run/llm.sock 约定一致）。"""
+    explicit = os.environ.get("AIRY_LLM_SOCK", "").strip()
+    if explicit:
+        return explicit
+    runtime = os.environ.get("AIRY_RUNTIME_DIR", "").strip()
+    if runtime:
+        return os.path.join(runtime, "llm.sock")
+    home = os.environ.get("AIRY_HOME", "").strip()
+    if home:
+        return os.path.join(home, "run", "llm.sock")
+    return os.path.join(os.path.expanduser("~/.airymaxrt"), "run", "llm.sock")
+
+
+class GatewayModelClient:
+    """经 agentrt/llm_d 网关执行一次真实对话（JSON-RPC ``complete``）。
+
+    连接失败/网关错误/空输出均抛 :class:`RuntimeError`，绝不伪造输出。
+    """
+
+    def __init__(self, sock_path: Optional[str] = None, timeout_s: float = 30.0):
+        self._sock_path = sock_path or _resolve_llm_sock()
+        self._timeout = timeout_s
+
+    def chat(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        params: Dict[str, Any] = {"messages": messages}
+        if temperature is not None:
+            params["temperature"] = temperature
+        if max_tokens is not None:
+            params["max_tokens"] = max_tokens
+        request = {"jsonrpc": "2.0", "method": "complete", "params": params, "id": 1}
+        data = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self._timeout)
+            try:
+                sock.connect(self._sock_path)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"无法连接 llm_d 网关 {self._sock_path}: {exc}"
+                ) from exc
+            sock.sendall(data)
+            chunks: List[bytes] = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                try:
+                    json.loads(b"".join(chunks).decode("utf-8"))
+                    break
+                except json.JSONDecodeError:
+                    continue
+        if not chunks:
+            raise RuntimeError(f"llm_d 网关未返回响应（{self._sock_path}）")
+        response = json.loads(b"".join(chunks).decode("utf-8"))
+        if response.get("error") is not None:
+            raise RuntimeError(f"llm_d 网关返回错误：{response['error']}")
+        result = response.get("result") or {}
+        try:
+            content = result["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError(f"llm_d 网关响应缺少 choices/message: {result!r}") from exc
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("llm_d 网关返回空补全内容")
+        return content
+
+
+def _parse_actual_output(content: str) -> Dict[str, Any]:
+    """把模型输出解析为结构化 dict；无法解析时如实报错。"""
+    text = content.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"模型输出不是合法 JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("模型输出须为 JSON 对象")
+    return parsed
 
 # ─── Data Models ──────────────────────────────────────────
 
@@ -216,18 +309,18 @@ class PromptEvaluator:
         timeout_ms: int = 30000,
         **kwargs: Any,
     ):
-        """离线 Prompt 评测引擎。
+        """Prompt 评测引擎。
 
-        0.1.6 生态 SSoT（S-3）：prompts 为「离线评测 + 模板库」定位，
-        无运行时渲染端点；历史 gateway_url 参数保留仅为向后兼容，不再使用。
-
-        默认 prompts_dir 解析为本叶仓模板根（独立 clone 与伞仓组装均正确）：
-        独立叶仓即仓库根 `prompts`；伞仓组装即 `ecosystem/prompts`。
+        通过 llm_d 网关（或注入的 llm_client）调用真实模型产出 actual_output；
+        模型不可达/输出无法解析时逐样本如实记录 error，不伪造评测输入。
         """
         if not prompts_dir:
             prompts_dir = str(Path(__file__).resolve().parents[2])
         self._prompts_dir = prompts_dir
         self._timeout_ms = timeout_ms
+        # 可注入真实模型客户端（需提供 chat(messages, **kw) -> str）；
+        # 缺省经 llm_d 网关调用，绝不把模板渲染冒充模型输出。
+        self._llm_client = kwargs.get("llm_client")
 
     # ── Main API ──────────────────────────────────────────
 
@@ -277,7 +370,7 @@ class PromptEvaluator:
         """评测单个样本。"""
         start = time.monotonic()
         try:
-            actual_output = self._render_offline(case, template)
+            actual_output = self._run_model(case, template)
             latency_ms = int((time.monotonic() - start) * 1000)
 
             precision = _compute_field_precision(case.expected_output, actual_output)
@@ -307,34 +400,44 @@ class PromptEvaluator:
                 error=str(exc),
             )
 
-    def _render_offline(
-        self, case: PromptCase, template: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """离线渲染 Prompt 模板并返回结构化校验结果。
+    def _get_client(self) -> Any:
+        """返回真实模型客户端（注入优先，否则经 llm_d 网关）。"""
+        if self._llm_client is not None:
+            return self._llm_client
+        return GatewayModelClient(timeout_s=max(self._timeout_ms, 1) / 1000.0)
 
-        0.1.6 生态 SSoT（S-3）：prompts 定位为「离线评测 + 模板库」——
-        无运行时渲染端点（gateway 无 /v1/prompt/execute 路由），因此评测
-        不再伪装在线调用 LLM，而是校验模板渲染本身：user_template 中的
-        变量占位符能否被样本 input 成功替换、渲染是否无异常。
-        """
-        user_tpl = template.get("user_template", "") or ""
-        # 简单占位符渲染：{field} → case.input 或模板默认值
+    @staticmethod
+    def _render_user_template(case: PromptCase, user_tpl: str) -> str:
+        """用样本字段渲染 user_template 的占位符。"""
         rendered = user_tpl
         for key, val in case.__dict__.items():
             placeholder = "{" + key + "}"
             if placeholder in rendered:
                 rendered = rendered.replace(placeholder, str(val))
-        # 残留未替换占位符视为渲染失败（模板变量与样本字段不匹配）
-        import re
-
         unresolved = re.findall(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}", rendered)
-        return {
-            "rendered": rendered,
-            "resolved": not unresolved,
-            "unresolved": unresolved,
-            "template_name": template.get("name", ""),
-            "version": template.get("version", ""),
-        }
+        if unresolved:
+            raise ValueError(f"模板存在未解析占位符: {unresolved}")
+        return rendered
+
+    def _run_model(
+        self, case: PromptCase, template: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """调用真实模型产出 actual_output；失败时异常上抛由调用方如实记录。"""
+        system = template.get("system", "") or ""
+        user = self._render_user_template(
+            case, template.get("user_template", "") or ""
+        )
+        messages: List[Dict[str, Any]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": user})
+
+        temperature = template.get("temperature")
+        max_tokens = template.get("max_tokens")
+        content = self._get_client().chat(
+            messages, temperature=temperature, max_tokens=max_tokens
+        )
+        return _parse_actual_output(content)
 
     def _build_report(
         self,
